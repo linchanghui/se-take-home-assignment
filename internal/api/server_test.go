@@ -54,7 +54,7 @@ func TestAPI_BotsAndRemove(t *testing.T) {
 	ts := newTestServer(t)
 	defer ts.Close()
 
-	resp, err := ts.Client().Post(ts.URL+"/api/v1/bots", "application/json", nil)
+	resp, err := ts.Client().Post(ts.URL+"/api/v1/bots", "application/json", strings.NewReader(`{"type":"fast"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,5 +71,33 @@ func TestAPI_BotsAndRemove(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusNoContent {
 		t.Fatalf("remove %d", resp2.StatusCode)
+	}
+}
+
+func TestAPI_AddBot_InvalidType(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp, err := ts.Client().Post(ts.URL+"/api/v1/bots", "application/json", strings.NewReader(`{"type":"turbo"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+}
+
+func TestAPI_AddBot_MissingType(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp, err := ts.Client().Post(ts.URL+"/api/v1/bots", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status %d", resp.StatusCode)
 	}
 }

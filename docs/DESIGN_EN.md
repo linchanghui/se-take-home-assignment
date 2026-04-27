@@ -11,10 +11,10 @@ It reflects the code as implemented (not the README alone). Paths refer to this 
 | Goal | Implementation idea |
 |------|------------------------|
 | Normal / VIP orders appear as **pending** | `CreatePendingOrder` + tier-specific tail enqueue |
-| **VIP before Normal** globally | `DequeuePeek` always prefers the VIP sub-queue when non-empty |
+| **VIP before Normal** globally with fast-bot VIP preference | Assignment keeps VIP-first globally; when both bot types compete for VIP, `fast` bot gets VIP first (fallback to `normal` when no fast bot exists) |
 | New VIP **after existing VIP**, but **before all Normal** | Two slices: `pendingVIP`, `pendingNorm`; new VIP `append` to VIP slice only |
 | **Monotonic unique** order IDs | `domain.OrderIDSeq`; first `Next()` returns **1** (`internal/domain/orderid.go`) |
-| Bots pick **one** order at a time, **~10s** cook | `Kitchen.runBot` + `clock.Sleep` on a per-cook context |
+| Bots pick **one** order at a time, with speed by type (`normal` ~10s, `fast` ~5s) | `Kitchen.runBot` + per-bot cook duration + `clock.Sleep` on a per-cook context |
 | **+Bot** starts workers that drain pending | `AddBot` + `AcquireNext` loop |
 | **-Bot** removes **newest** bot; in-flight order returns to pending | `RemoveBot` (LIFO) cancels bot context → `CancelAndRequeue` if cook was interrupted |
 | No persistence | All state in `Memory` + `Kitchen` in RAM |
@@ -55,9 +55,12 @@ It reflects the code as implemented (not the README alone). Paths refer to this 
 
 ## 4. Queue rules (pure functions)
 
-`internal/domain/queue_rules.go`:
+`internal/domain/queue_rules.go` and assignment policy:
 
-- **`DequeuePeek(vipLen, normalLen)`** — next assignment source: **VIP if `vipLen > 0`**, else **Normal if `normalLen > 0`**, else no work.
+- Base dequeue is still VIP-first then Normal.
+- **Phase-1 bot-aware rule** (minimum viable policy):
+  - `fast` bot: pick VIP first; if no VIP, pick Normal.
+  - `normal` bot: if any fast bot exists, do not take VIP while Normal exists; if no fast bot exists, fallback to VIP-first behavior.
 - **`RequeueInsertIndex(currentTierLen, originalIndex)`** — clamps `originalIndex` to `[0, currentTierLen]` so re-insert never panics.
 
 **FIFO within each tier**: new pending IDs are **`append`**ed to the tail of the corresponding slice (`enqueuePendingLocked`).
@@ -86,7 +89,9 @@ It reflects the code as implemented (not the README alone). Paths refer to this 
 
 `tryAssignLocked`:
 
-1. `DequeuePeek(len(pendingVIP), len(pendingNorm))`.
+1. Determine assign source with bot-aware policy:
+   - For `fast` bot, prefer `pendingVIP[0]`, then `pendingNorm[0]`.
+   - For `normal` bot, if fast bots exist then prefer `pendingNorm[0]` (avoid stealing VIP); when no fast bots exist, fallback to VIP-first.
 2. Pop **head** of the chosen slice: `id := slice[0]`, then `slice = slice[1:]` (Go slice re-slice; logical FIFO).
 3. Call `StartProcessing(botID, tier, idx)` on that order.
 
@@ -109,6 +114,24 @@ That implies **`CancelAndRequeue`** (which uses `RequeueInsertIndex(tierLen, o.P
   4. Else on success → **`CompleteOrder`**.
 
 So **only the bot that was removed** (the **newest** one) may fire `CancelAndRequeue` for **its current** processing order — not “the order before `pendingVIP[0]`” in general (see demo D4).
+
+### 7.1 Bot types and speed profile
+
+The model supports two bot types:
+
+- **`normal` bot**: default cook duration is about **10s**.
+- **`fast` bot**: default cook duration is about **5s**.
+
+The only behavioral difference is the cook duration. Queue assignment semantics remain unchanged.
+
+### 7.2 Assignment policy across bot types (Phase 1)
+
+`fast` vs `normal` affects **who gets VIP first** when both bot types compete, while tier ordering rules remain:
+
+- `fast` bot has VIP preference.
+- `normal` bot falls back to VIP-first only when no fast bot exists.
+- FIFO is still preserved inside each tier (`pendingVIP`, `pendingNorm`).
+- The policy is scheduling-only; it does not change order data model or status transitions.
 
 ---
 
@@ -176,6 +199,21 @@ Suppose two bots:
 
 `RemoveBot` removes **only the newest bot** (LIFO). The requeued order is **whichever order that bot was cooking** (e.g. **4**), not necessarily related to **5** as “previous element in the slice” — **5** was never adjacent to **4** in `pendingVIP` because **4** left the slice when assigned.
 
+### D5 — Fast bot preferred for VIP (Phase 1)
+
+Suppose `pendingVIP=[1]`, `pendingNorm=[]`, and two bots are waiting to acquire:
+
+- Bot A (`normal`, 10s)
+- Bot B (`fast`, 5s)
+
+Expected assignment:
+
+- Order **1** is assigned to **fast bot** (Bot B), not normal bot.
+
+Fallback case:
+
+- If no fast bot exists, normal bot assigns VIP first (original VIP-before-Normal behavior remains available as fallback).
+
 ---
 
 ## 10. Snapshot and HTTP (short)
@@ -197,6 +235,21 @@ Suppose two bots:
 README asks that on “-Bot”, the order returns to its **“original position”** in pending while keeping VIP/Normal priority.
 
 This codebase enforces **tier** via `PendingTier` and **position inside that tier’s slice** via `RequeueInsertIndex` + `insertIDAt`. Because **`PendingIndex` is always `0`** for orders assigned through `tryAssignLocked`, **requeue after bot interrupt is typically “front of that tier’s slice”**, not a remembered mid-queue index from before dequeue — unless another API path established a different `PendingIndex`.
+
+Bot speed type (`fast`/`normal`) is orthogonal to this nuance: it changes cook time only and does not change requeue placement rules.
+
+---
+
+## 13. Test impact and update strategy (for fast/normal bots)
+
+When introducing `fast` and `normal` bot speeds, include targeted tests and audit legacy tests:
+
+- Add tests to verify default cook duration by bot type (`fast=5s`, `normal=10s`).
+- Add scheduling tests for Phase-1 policy:
+  - fast+normal compete for one VIP -> fast gets it.
+  - no fast bot -> normal can still consume VIP.
+- Keep existing VIP-first, tier FIFO, and remove-latest-bot semantics tests; update only fixtures/expectations that assumed a single 10s speed.
+- For time-sensitive tests, avoid brittle wall-clock assertions; prefer controllable clock-based assertions and status transitions.
 
 ---
 

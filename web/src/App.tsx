@@ -10,7 +10,7 @@ type Order = {
   completed_at?: string;
 };
 
-type Bot = { id: number; state: string };
+type Bot = { id: number; type: string; state: string };
 
 type Snapshot = {
   pending: Order[];
@@ -30,8 +30,14 @@ function apiUrl(path: string): string {
   return b + tail;
 }
 
-const api = (path: string, init?: RequestInit) =>
-  fetch(apiUrl(path), { ...init, headers: { "Content-Type": "application/json", ...init?.headers } });
+async function api(path: string, init?: RequestInit): Promise<Response> {
+  const r = await fetch(apiUrl(path), { ...init, headers: { "Content-Type": "application/json", ...init?.headers } });
+  if (!r.ok) {
+    const text = await r.text();
+    throw new Error(text || `http ${r.status}`);
+  }
+  return r;
+}
 
 export default function App() {
   const [snap, setSnap] = useState<Snapshot | null>(null);
@@ -59,8 +65,8 @@ export default function App() {
     await refresh();
   };
 
-  const addBot = async () => {
-    await api("/api/v1/bots", { method: "POST" });
+  const addBot = async (type: "normal" | "fast") => {
+    await api("/api/v1/bots", { method: "POST", body: JSON.stringify({ type }) });
     await refresh();
   };
 
@@ -84,8 +90,11 @@ export default function App() {
         <button type="button" onClick={() => void newOrder("vip")}>
           New VIP Order
         </button>
-        <button type="button" onClick={() => void addBot()}>
-          + Bot
+        <button type="button" onClick={() => void addBot("normal")}>
+          + Normal Bot
+        </button>
+        <button type="button" onClick={() => void addBot("fast")}>
+          + Fast Bot
         </button>
         <button type="button" onClick={() => void removeBot()}>
           - Bot
@@ -111,7 +120,7 @@ export default function App() {
             <ul>
               {snap.bots.map((b) => (
                 <li key={b.id}>
-                  #{b.id} — {b.state}
+                  #{b.id} [{b.type}] — {b.state}
                 </li>
               ))}
             </ul>

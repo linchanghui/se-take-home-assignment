@@ -22,6 +22,7 @@ type OrderDTO struct {
 // BotDTO 机器人快照。
 type BotDTO struct {
 	ID    uint64 `json:"id"`
+	Type  string `json:"type"`
 	State string `json:"state"` // idle | working
 }
 
@@ -92,9 +93,14 @@ func dtoOrders(orders []*domain.Order) []OrderDTO {
 func (k *Kitchen) Snapshot(ctx context.Context) (*Snapshot, error) {
 	_ = ctx
 	k.mu.Lock()
-	botIDs := make([]domain.BotID, len(k.bots))
+	type botView struct {
+		id      domain.BotID
+		botType BotType
+		cooling bool
+	}
+	botStates := make([]botView, len(k.bots))
 	for i, h := range k.bots {
-		botIDs[i] = h.id
+		botStates[i] = botView{id: h.id, botType: h.botType, cooling: h.cooling}
 	}
 	k.mu.Unlock()
 
@@ -103,16 +109,19 @@ func (k *Kitchen) Snapshot(ctx context.Context) (*Snapshot, error) {
 	complete := k.mem.ListByStatus(domain.OrderComplete)
 	exception := k.mem.ListByStatus(domain.OrderException)
 
-	bots := make([]BotDTO, 0, len(botIDs))
-	for _, bid := range botIDs {
+	bots := make([]BotDTO, 0, len(botStates))
+	for _, b := range botStates {
 		st := "idle"
+		if b.cooling {
+			st = "cooling"
+		}
 		for _, o := range processing {
-			if o.BotID != nil && *o.BotID == bid {
+			if o.BotID != nil && *o.BotID == b.id {
 				st = "working"
 				break
 			}
 		}
-		bots = append(bots, BotDTO{ID: uint64(bid), State: st})
+		bots = append(bots, BotDTO{ID: uint64(b.id), Type: string(b.botType), State: st})
 	}
 	sort.Slice(bots, func(i, j int) bool { return bots[i].ID < bots[j].ID })
 	return &Snapshot{

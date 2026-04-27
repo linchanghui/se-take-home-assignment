@@ -3,6 +3,7 @@ package memory
 import (
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/feedme/se-take-home-assignment/internal/domain"
 )
@@ -160,6 +161,53 @@ func TestMemory_ConcurrentCreateAndDequeue_DeadlockFree(t *testing.T) {
 	}
 	if drained != creators*per {
 		t.Fatalf("want drained %d got %d", creators*per, drained)
+	}
+}
+
+func TestMemory_AssignNext_FastBotGetsVIPWhenCompeting(t *testing.T) {
+	m := NewMemory()
+	vip, err := m.CreatePendingOrder(domain.TierVIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreatePendingOrder(domain.TierNormal); err != nil {
+		t.Fatal(err)
+	}
+
+	m.RegisterBot(domain.BotTypeFast)
+	normalOrder, ok := m.AssignNextToBotWithType(1, domain.BotTypeNormal)
+	if !ok || normalOrder.Tier != domain.TierNormal {
+		t.Fatalf("normal bot should take normal first when fast exists, got ok=%v tier=%v", ok, normalOrder.Tier)
+	}
+	fastOrder, ok := m.AssignNextToBotWithType(2, domain.BotTypeFast)
+	if !ok || fastOrder.ID != vip.ID || fastOrder.Tier != domain.TierVIP {
+		t.Fatalf("fast bot should take vip, got ok=%v id=%v tier=%v", ok, fastOrder.ID, fastOrder.Tier)
+	}
+}
+
+func TestMemory_AssignNext_NormalFallbackToVIPWithoutFast(t *testing.T) {
+	m := NewMemory()
+	vip, err := m.CreatePendingOrder(domain.TierVIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	order, ok := m.AssignNextToBotWithType(1, domain.BotTypeNormal)
+	if !ok || order.ID != vip.ID || order.Tier != domain.TierVIP {
+		t.Fatalf("normal fallback should consume vip, got ok=%v id=%v tier=%v", ok, order.ID, order.Tier)
+	}
+}
+
+func TestMemory_ProactiveCancelToken_ThrottledByWindow(t *testing.T) {
+	m := NewMemory()
+	if ok := m.TryAcquireProactiveCancelToken(50 * time.Millisecond); !ok {
+		t.Fatal("first token should pass")
+	}
+	if ok := m.TryAcquireProactiveCancelToken(50 * time.Millisecond); ok {
+		t.Fatal("second token should be throttled")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if ok := m.TryAcquireProactiveCancelToken(50 * time.Millisecond); !ok {
+		t.Fatal("token should recover after window")
 	}
 }
 

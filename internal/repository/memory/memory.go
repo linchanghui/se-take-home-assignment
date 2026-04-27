@@ -17,8 +17,15 @@ type Memory struct {
 	orders      map[domain.OrderID]*domain.Order
 	pendingVIP  []domain.OrderID
 	pendingNorm []domain.OrderID
+	fastBotCnt  int
+	lastProactiveCancelAt time.Time
 
 	wake chan struct{}
+}
+
+type QueueStats struct {
+	PendingVIP  int
+	PendingNorm int
 }
 
 // NewMemory 构造空仓储。
@@ -131,25 +138,50 @@ func (m *Memory) CreatePendingOrder(tier domain.Tier) (*domain.Order, error) {
 	return out, nil
 }
 
-func (m *Memory) tryAssignLocked(botID domain.BotID) (*domain.Order, bool) {
-	fromVIP, has := domain.DequeuePeek(len(m.pendingVIP), len(m.pendingNorm))
-	if !has {
-		return nil, false
-	}
+func (m *Memory) tryAssignLocked(botID domain.BotID, botType domain.BotType) (*domain.Order, bool) {
 	var tier domain.Tier
 	var id domain.OrderID
 	var idx int
-	if fromVIP {
-		idx = 0
-		id = m.pendingVIP[0]
-		m.pendingVIP = m.pendingVIP[1:]
-		tier = domain.TierVIP
-	} else {
+	switch {
+	case botType == domain.BotTypeFast:
+		if len(m.pendingVIP) > 0 {
+			idx = 0
+			id = m.pendingVIP[0]
+			m.pendingVIP = m.pendingVIP[1:]
+			tier = domain.TierVIP
+			break
+		}
+		if len(m.pendingNorm) == 0 {
+			return nil, false
+		}
 		idx = 0
 		id = m.pendingNorm[0]
 		m.pendingNorm = m.pendingNorm[1:]
 		tier = domain.TierNormal
+	case m.fastBotCnt > 0 && len(m.pendingNorm) > 0:
+		// Phase-1: if fast bots exist, normal bots consume normal queue first.
+		idx = 0
+		id = m.pendingNorm[0]
+		m.pendingNorm = m.pendingNorm[1:]
+		tier = domain.TierNormal
+	default:
+		fromVIP, has := domain.DequeuePeek(len(m.pendingVIP), len(m.pendingNorm))
+		if !has {
+			return nil, false
+		}
+		if fromVIP {
+			idx = 0
+			id = m.pendingVIP[0]
+			m.pendingVIP = m.pendingVIP[1:]
+			tier = domain.TierVIP
+		} else {
+			idx = 0
+			id = m.pendingNorm[0]
+			m.pendingNorm = m.pendingNorm[1:]
+			tier = domain.TierNormal
+		}
 	}
+
 	o := m.orders[id]
 	if o == nil {
 		panic("memory: pending queue references missing order")
@@ -162,9 +194,13 @@ func (m *Memory) tryAssignLocked(botID domain.BotID) (*domain.Order, bool) {
 
 // AssignNextToBot 尝试将队头一单分配给 bot；无单则 ok=false（不阻塞）。
 func (m *Memory) AssignNextToBot(botID domain.BotID) (*domain.Order, bool) {
+	return m.AssignNextToBotWithType(botID, domain.BotTypeNormal)
+}
+
+func (m *Memory) AssignNextToBotWithType(botID domain.BotID, botType domain.BotType) (*domain.Order, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	o, ok := m.tryAssignLocked(botID)
+	o, ok := m.tryAssignLocked(botID, botType)
 	if !ok {
 		return nil, false
 	}
@@ -172,12 +208,12 @@ func (m *Memory) AssignNextToBot(botID domain.BotID) (*domain.Order, bool) {
 }
 
 // AcquireNext 阻塞直到 ctx 结束或成功分配到一单。
-func (m *Memory) AcquireNext(ctx context.Context, botID domain.BotID) (*domain.Order, error) {
+func (m *Memory) AcquireNext(ctx context.Context, botID domain.BotID, botType domain.BotType) (*domain.Order, error) {
 	stop := context.AfterFunc(ctx, func() { m.notify() })
 	defer stop()
 	for {
 		m.mu.Lock()
-		o, ok := m.tryAssignLocked(botID)
+		o, ok := m.tryAssignLocked(botID, botType)
 		if ok {
 			out := cloneOrder(o)
 			m.mu.Unlock()
@@ -190,6 +226,48 @@ func (m *Memory) AcquireNext(ctx context.Context, botID domain.BotID) (*domain.O
 		case <-m.wake:
 		}
 	}
+}
+
+func (m *Memory) RegisterBot(botType domain.BotType) {
+	if botType != domain.BotTypeFast {
+		return
+	}
+	m.mu.Lock()
+	m.fastBotCnt++
+	m.mu.Unlock()
+	m.notify()
+}
+
+func (m *Memory) UnregisterBot(botType domain.BotType) {
+	if botType != domain.BotTypeFast {
+		return
+	}
+	m.mu.Lock()
+	if m.fastBotCnt > 0 {
+		m.fastBotCnt--
+	}
+	m.mu.Unlock()
+	m.notify()
+}
+
+func (m *Memory) GetQueueStats() QueueStats {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return QueueStats{
+		PendingVIP:  len(m.pendingVIP),
+		PendingNorm: len(m.pendingNorm),
+	}
+}
+
+func (m *Memory) TryAcquireProactiveCancelToken(window time.Duration) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	if !m.lastProactiveCancelAt.IsZero() && now.Sub(m.lastProactiveCancelAt) < window {
+		return false
+	}
+	m.lastProactiveCancelAt = now
+	return true
 }
 
 // CompleteOrder 将 processing 订单标为 complete（须匹配 botID）。

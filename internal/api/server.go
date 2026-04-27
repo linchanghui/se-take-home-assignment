@@ -2,6 +2,8 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -114,9 +116,25 @@ func (s *Server) handleBots(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, snap.Bots)
 	case http.MethodPost:
-		b, err := s.Kitchen.AddBot(r.Context())
+		type addBotBody struct {
+			Type string `json:"type"`
+		}
+		var body addBotBody
+		if r.Body != nil {
+			err := json.NewDecoder(r.Body).Decode(&body)
+			if err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+		}
+		botType := strings.ToLower(strings.TrimSpace(body.Type))
+		if botType == "" {
+			http.Error(w, `type must be "fast" or "normal"`, http.StatusBadRequest)
+			return
+		}
+		b, err := s.Kitchen.AddBotByType(r.Context(), service.BotType(botType))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		writeJSON(w, b)

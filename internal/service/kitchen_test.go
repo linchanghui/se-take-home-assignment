@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,36 @@ func waitUntil(t *testing.T, pred func() bool) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	t.Fatal("timeout waiting condition")
+}
+
+type recordingClock struct {
+	mu        sync.Mutex
+	durations []time.Duration
+}
+
+func (r *recordingClock) Now() time.Time { return time.Unix(0, 0).UTC() }
+
+func (r *recordingClock) Sleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	r.mu.Lock()
+	r.durations = append(r.durations, d)
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *recordingClock) seen(d time.Duration) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, cur := range r.durations {
+		if cur == d {
+			return true
+		}
+	}
+	return false
 }
 
 func TestKitchen_OneBot_CompletesWithFakeClock(t *testing.T) {
@@ -108,4 +139,68 @@ func TestKitchen_FailProcessing_GoesException(t *testing.T) {
 	if len(s.Pending) != 1 || s.Pending[0].Status != "pending" {
 		t.Fatalf("retry: %#v", s.Pending)
 	}
+}
+
+func TestKitchen_AddBotByType_ReturnsTypeInSnapshot(t *testing.T) {
+	m := memory.NewMemory()
+	k := NewKitchen(m, clock.FakeClock{})
+	if _, err := k.AddBotByType(context.Background(), BotTypeNormal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.AddBotByType(context.Background(), BotTypeFast); err != nil {
+		t.Fatal(err)
+	}
+	s, err := k.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Bots) != 2 {
+		t.Fatalf("want 2 bots got %d", len(s.Bots))
+	}
+	if s.Bots[0].Type != "normal" || s.Bots[1].Type != "fast" {
+		t.Fatalf("unexpected bot types: %#v", s.Bots)
+	}
+}
+
+func TestKitchen_AddBotByType_RejectsUnknownType(t *testing.T) {
+	m := memory.NewMemory()
+	k := NewKitchen(m, clock.FakeClock{})
+	if _, err := k.AddBotByType(context.Background(), BotType("turbo")); err == nil {
+		t.Fatal("expected invalid bot type error")
+	}
+}
+
+func TestKitchen_ProactiveCancel_RequeueAndCooling(t *testing.T) {
+	m := memory.NewMemory()
+	k := NewKitchen(m, clock.RealClock{}, WithCookDuration(1500*time.Millisecond))
+	if _, err := k.CreateOrder(context.Background(), domain.TierNormal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.AddBotByType(context.Background(), BotTypeNormal); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, func() bool {
+		s, _ := k.Snapshot(context.Background())
+		return len(s.Processing) == 1
+	})
+	if _, err := k.CreateOrder(context.Background(), domain.TierVIP); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, func() bool {
+		s, _ := k.Snapshot(context.Background())
+		if len(s.Bots) == 0 {
+			return false
+		}
+		hasNormal := false
+		hasVIP := false
+		for _, p := range s.Pending {
+			if p.Tier == "normal" {
+				hasNormal = true
+			}
+			if p.Tier == "vip" {
+				hasVIP = true
+			}
+		}
+		return s.Bots[0].State == "cooling" && hasNormal && hasVIP
+	})
 }
